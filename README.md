@@ -1,91 +1,95 @@
-# *This project has been created as part of the 42 curriculum by rkadri.*
+# codexion
 
-## Description
+Coders sit around a table with one USB dongle between each pair. A coder needs
+both neighbouring dongles to compile, then debugs, refactors and starts again.
+One that waits too long to compile burns out. Each coder is a thread, and the
+[scheduler](#arguments) decides who gets a dongle next.
 
-Codexion is a simulation built with threads and mutexes.
+![Five coders taking turns with the dongles, beside a timeline of what each one does](preview.webp)
 
-`N` coders sit around a table. There are `N` USB dongles between them. Each coder is a thread. A coder needs two dongles to compile: the one on their left and the one on their right. After compiling, they put both dongles back, then debug, then refactor, then start again.
+    git clone https://github.com/0xrreda/multithreading-scheduler.git
+    cd multithreading-scheduler
+    make
+    ./codexion 5 900 200 200 200 7 50 edf
 
-A coder burns out if they do not start a new compile within `time_to_burnout` milliseconds. A monitor thread watches for this and stops the simulation. The simulation also stops when every coder has compiled enough times.
+It needs `cc`, `make` and POSIX threads, and it prints a log. The animation
+above is the first 2.4 seconds of that run, slowed down and drawn from the log.
+A ring is the time a coder has left, and a red dongle is cooling down.
 
-Each dongle has a mutex, a condition variable, and a small priority queue. The queue decides who gets the dongle next.
+## Arguments
 
-## Instructions
+    ./codexion coders burnout compile debug refactor compiles cooldown scheduler
 
-Compile:
+All eight are needed, and times are in milliseconds.
 
-```sh
-make
-```
+| Argument    | Meaning                                                | Least |
+| ----------- | ------------------------------------------------------ | ----: |
+| `coders`    | how many coders, and dongles                           |     1 |
+| `burnout`   | longest time from one compile start to the next        |     1 |
+| `compile`   | time spent compiling                                   |     1 |
+| `debug`     | time spent debugging                                   |     0 |
+| `refactor`  | time spent refactoring                                 |     0 |
+| `compiles`  | stop once every coder has compiled this many times     |     1 |
+| `cooldown`  | how long a dongle rests after it is put back           |     0 |
+| `scheduler` | `fifo`: who asked first. `edf`: who burns out soonest |       |
 
-Run:
+The run also stops as soon as one coder burns out:
 
-```sh
-./codexion number_of_coders time_to_burnout time_to_compile time_to_debug time_to_refactor number_of_compiles_required dongle_cooldown scheduler
-```
+    ./codexion 1 800 200 200 200 10 0 fifo                # one dongle, never compiles
+    ./codexion 4 310 200 100 100 10 0 fifo                # too tight, burns out
+    ./codexion 5 2000 200 200 200 10 0 fifo               # everyone makes it
 
-All arguments are needed. Times are in milliseconds. `scheduler` is `fifo` or `edf`:
+## Output
 
-- `fifo`: the coder who asked first gets the dongle.
-- `edf`: the coder closest to burning out gets the dongle. Its deadline is `last_compile_start + time_to_burnout`.
+One line per event: the time, the coder and what happened.
 
-Examples:
+    0 1 has taken a dongle
+    0 1 has taken a dongle
+    0 1 is compiling
+    0 3 has taken a dongle
+    0 3 has taken a dongle
+    0 3 is compiling
+    200 3 is debugging
 
-```sh
-./codexion 1 800 200 200 200 10 0 fifo     # only 1 dongle, cannot compile, burns out at ~800
-./codexion 5 2000 200 200 200 10 0 fifo    # no burnout, stops after 10 compiles each
-./codexion 5 2000 200 200 200 7 0 edf      # same, with edf
-```
+Lines never mix, and `burned out` is always the last one.
 
-Makefile rules: `all`, `clean`, `fclean`, `re`.
-Flags: `cc -Wall -Wextra -Werror -pthread`.
+## How it shares the dongles
 
-## Blocking cases handled
+Each dongle has a mutex, a condition variable and a queue for its two
+neighbours. A coder joins both queues in one step, then takes the dongles one at
+a time. It gets a dongle when it is first in the queue, the dongle is free and
+the cooldown is over. Until then it sleeps instead of spinning.
 
-**Deadlock.** A deadlock needs the four Coffman conditions. Two of them are kept: only one coder can hold a dongle, and nobody can take a dongle from its owner. The other two are broken:
+With `fifo`, both queues agree on who came first, so coders can't end up waiting
+for each other in a circle. A monitor thread looks for a burnout every 250 µs.
 
-- *Hold and wait*: a coder asks for both dongles in one step, before waiting for either of them. If it gets the first one but the simulation stops, it gives it back.
-- *Circular wait*: a coder never grabs a dongle directly. It gets one only when it is first in that dongle's queue. Both requests are added in one step, so the two queues agree with each other. A deadlock would need every coder to be in front of its neighbour on one dongle and behind it on the other. That is a loop inside a sorted order, so it cannot happen.
+There are no global variables. These are the locks:
 
-**Starvation.** Each request is sorted by `(priority, arrival number, coder id)`. With `fifo` the priority is the arrival number. With `edf` it is the burnout deadline. The last two fields make the order always clear, so a request is never skipped forever. With `edf`, the coder closest to burnout goes first.
+| Lock          | Protects                                        |
+| ------------- | ----------------------------------------------- |
+| `dongle.lock` | who holds the dongle, its cooldown and queue    |
+| `coder.state` | last compile start and count, read by the monitor |
+| `enqueue`     | joining both queues in one step                 |
+| `log`         | one message at a time                           |
+| `stop_lock`   | the flag that ends the run                      |
 
-**Cooldown.** When a dongle is released, it stores `now + dongle_cooldown`. The first coder in the queue sleeps with `pthread_cond_timedwait` until that time. It does not loop and waste CPU, and nobody can take the dongle earlier.
+## Changing things
 
-**One coder.** With one coder there is only one dongle. The coder takes it, prints one line, and waits. It can never compile, so the monitor makes it burn out.
+- `coder.c`, `coder_utils.c`: what a coder does
+- `dongle.c`, `dongle_utils.c`: taking and putting back dongles
+- `heap.c`, `heap_utils.c`: the queues
+- `monitor.c`: burnout and the end of the run
+- `sim.c`, `state.c`: setup, cleanup, logging
+- `main.c`, `parser.c`, `utils.c`: arguments and time
 
-**Burnout timing.** The monitor checks every 250 µs, which is much faster than the 10 ms limit. It takes the log mutex, sets the stop flag, then prints `burned out`. So this line is always the last one.
+`make` builds it, and `make re` builds it again from scratch. `make clean`
+removes the object files, `make fclean` the program too.
 
-**Mixed logs.** Every message is printed while holding the log mutex. The two `has taken a dongle` lines and the `is compiling` line are printed together under one lock, so nothing can cut between them. Nothing is printed after the simulation stops.
+## Credits
 
-## Thread synchronization mechanisms
-
-There are no global variables. Each thread gets a pointer to its own `t_coder` or to the shared `t_simulation`.
-
-| Primitive | Protects | Why |
-| --- | --- | --- |
-| `pthread_mutex_t dongle->lock` | `held`, `available_at`, the queue | one owner per dongle |
-| `pthread_cond_t dongle->cond` | — | waiting coders sleep instead of looping |
-| `pthread_mutex_t sim->enqueue` | the two requests | both are added in one step |
-| `pthread_mutex_t sim->log` | `stdout` | one message at a time |
-| `pthread_mutex_t sim->stop_lock` | `stopped` | used only by `sim_stopped()` and `sim_stop()` |
-| `pthread_mutex_t coder->state` | `last_compile_start`, `compiles_count` | shared by a coder and the monitor |
-
-**How races are avoided.** `coder->state` is the only place where a coder thread and the monitor thread meet. The coder writes `last_compile_start` before it compiles, and `compiles_count` after. The monitor reads both. They use the same mutex, and neither side ever touches these fields without it, so the monitor always reads a complete value. The same rule is used for `stopped` and for the dongle fields.
-
-**How threads talk to each other.** Coders never talk directly. When a coder releases a dongle, it calls `pthread_cond_broadcast` on it, so waiting coders wake up. To stop everything, the monitor sets `stopped` and broadcasts on every dongle. Threads sleeping in `pthread_cond_wait` wake up, see the flag, and leave their loop. No thread is ever killed from outside. `precise_sleep()` also checks the flag while it sleeps, so a stop is seen in about one millisecond.
-
-## Resources
-
-- `man`  an interface to the system reference manuals.
-- [Unix Threads in C](https://youtube.com/playlist?list=PLfqABt5AS4FmuQf70psXrsMLEDQXNkLq2&si=mwWF-HyGw58vp6KE).
-- [Why Are Threads Needed On Single Core Processors](https://youtu.be/M9HHWFp84f0?si=BwUXC8N4AOv-DQBm).
-- [Threads On Multicore Systems](https://youtu.be/5sw9XJokAqw?si=x8OsFl_yFc4yaqUV).
-
-### AI usage
-
-AI was used in the following ways during this project:
-
-- **Explaining**: condition variables, EDF scheduling, ....
-- **README drafting**: this README was drafted with AI assistance.
-# Codexion
-# Codexion
+- [Unix threads in C](https://youtube.com/playlist?list=PLfqABt5AS4FmuQf70psXrsMLEDQXNkLq2),
+  [why threads on one core](https://youtu.be/M9HHWFp84f0) and
+  [threads on many cores](https://youtu.be/5sw9XJokAqw), and `man`.
+- AI helped explain condition variables and EDF scheduling, and write this
+  README.
+- Built at 1337, for the 42 curriculum.
